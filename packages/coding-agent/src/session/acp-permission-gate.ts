@@ -22,6 +22,17 @@ export const PERMISSION_OPTIONS: ClientBridgePermissionOption[] = [
 /** Permission options indexed by their wire identifiers; unknown IDs miss and fail closed. */
 export const PERMISSION_OPTIONS_BY_ID = new Map(PERMISSION_OPTIONS.map(option => [option.optionId, option]));
 
+/** Board `ui.approve` answers mapped onto the ACP permission option ids. Unknown answers reject once. */
+export function permissionKindFromApprovalAnswer(answer: unknown): string {
+	if (answer === "once") return "allow_once";
+	if (answer === "session") return "allow_always";
+	if (answer === "deny") return "reject_once";
+	if (answer && typeof answer === "object" && "always" in answer) {
+		return answer.always === true ? "allow_always" : "allow_once";
+	}
+	return "reject_once";
+}
+
 function getEditDestructiveIntent(args: unknown): { kind: "delete" | "move"; paths: string[] } | undefined {
 	if (!isRecord(args)) return undefined;
 
@@ -138,4 +149,20 @@ export function extractPermissionLocations(
 	pushPath(args.source);
 	pushPath(args.destination);
 	return out;
+}
+
+/**
+ * Kind selected by the ACP client's `session/request_permission` when `ctx.ui.approve`
+ * won the race. The board's `permit` answer has no entry. Read once.
+ */
+const acpApprovalKinds = new WeakMap<object, string>();
+
+export function rememberAcpApprovalKind(prompt: object, kind: string): void {
+	acpApprovalKinds.set(prompt, kind);
+}
+
+export function takeAcpApprovalKind(prompt: object): string | undefined {
+	const kind = acpApprovalKinds.get(prompt);
+	acpApprovalKinds.delete(prompt);
+	return kind;
 }

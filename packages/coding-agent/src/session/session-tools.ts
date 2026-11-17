@@ -66,6 +66,7 @@ import { resolveEditMode } from "../utils/edit-mode";
 import {
 	extractPermissionLocations,
 	getPermissionIntent,
+	permissionKindFromApprovalAnswer,
 	PERMISSION_OPTIONS,
 	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
@@ -1380,6 +1381,8 @@ export class SessionTools {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
 					let raced: PermissionRaceResult;
+					const approvalAbort = new AbortController();
+					const wireCancel = AbortSignal.any([userSteering.signal, approvalAbort.signal]);
 					try {
 						raced = await this.#host.waitForUser(() => {
 							const permissionPromise = bridge.requestPermission!(
@@ -1399,17 +1402,42 @@ export class SessionTools {
 								},
 								PERMISSION_OPTIONS,
 								signal,
-								// The bridge cancels its pending wire dialog when the
-								// steer wins; the gate's own race above classifies the
-								// outcome either way. The derived signal keeps the wire
-								// cancel on user steering only — an agent-authored or
-								// IRC steer that aborted the loop signal leaves the
-								// client's dialog open.
-								userSteering.signal,
+								// Cancel the client dialog when the user steers or a board
+								// permit wins. An agent-authored steer still leaves it open.
+								wireCancel,
 							).then(outcome => ({ kind: "permission" as const, outcome }));
-							return Promise.race([permissionPromise, abortPromise, steerPromise]);
+							const approve = this.#host.extensionRunner()?.getUIContext().approve;
+							const approveSignal = signal
+								? AbortSignal.any([signal, approvalAbort.signal])
+								: approvalAbort.signal;
+							const approvePromise = approve
+								? approve(
+										{
+											full: command ? `$ ${command}\n\n${permissionIntent.title}` : permissionIntent.title,
+											compact: permissionIntent.title,
+											...(cacheable ? { session: "Always allow" } : {}),
+										},
+										{ signal: approveSignal },
+									).then(
+										answer => ({
+											kind: "permission" as const,
+											outcome: {
+												outcome: "selected" as const,
+												optionId: permissionKindFromApprovalAnswer(answer),
+											},
+										}),
+										error => {
+											if (error instanceof DOMException && error.name === "AbortError") {
+												return { kind: "aborted" as const };
+											}
+											throw error;
+										},
+									)
+								: new Promise<PermissionRaceResult>(() => {});
+							return Promise.race([permissionPromise, approvePromise, abortPromise, steerPromise]);
 						});
 					} finally {
+						approvalAbort.abort();
 						signal?.removeEventListener("abort", onAbort);
 						steeringSignal.removeEventListener("abort", onLoopSteer);
 						arrivalSignal.removeEventListener("abort", onArrival);

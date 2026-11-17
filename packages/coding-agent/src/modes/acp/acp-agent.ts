@@ -51,6 +51,10 @@ import {
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	getExtensionUISelectOptionLabel,
+	type SessionModeState as ExtensionSessionModeState,
+	type SessionModeRequest,
+	type SessionModeResult,
+	type PlanReviewChoice,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
@@ -83,6 +87,7 @@ import { AUTO_THINKING, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/th
 import {
 	choiceValue,
 	defaultFormData,
+	fieldError,
 	fieldQuestions,
 	formContext,
 	type HtmlFormData,
@@ -111,8 +116,17 @@ import {
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
+import {
+	AcpPlanReview,
+	acpSessionModeState,
+	PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT,
+	planReviewChoices,
+	type AcpPlanReviewDecision,
+} from "./acp-plan-review";
+import { isMCPToolName } from "../../tools/builtin-names";
+import { readFileSync } from "node:fs";
 
-import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
+import { cfgDisabledExtensions, cfgExtensionHandlersModeControl, cfgExtensions } from "../../extensibility/settings";
 import { cfgMcpStartupTimeoutMs } from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 
@@ -416,6 +430,9 @@ type ManagedSessionRecord = {
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
+	planReview: AcpPlanReview | undefined;
+	/** Tool names to restore when plan mode exits. MCP tools stay on their own partition. */
+	planTools: string[] | undefined;
 };
 
 type ReplayableMessage = {
@@ -758,35 +775,83 @@ function formElicitationSchema(form: HtmlForm): {
 	return { properties, required };
 }
 
-/** Form data from an accepted elicitation of {@link formElicitationSchema}, keeping only values the form offers. */
+/** Hold a dialog until its abort signal fires. No signal means an external answerer owns the exit. */
+function holdUntilAbort(signal: AbortSignal | undefined): Promise<never> {
+	if (signal?.aborted) return Promise.reject(new DOMException("The dialog was aborted", "AbortError"));
+	const { promise, reject } = Promise.withResolvers<never>();
+	signal?.addEventListener("abort", () => reject(new DOMException("The dialog was aborted", "AbortError")), {
+		once: true,
+	});
+	return promise;
+}
+
+/**
+ * Form data from an accepted elicitation. Hidden inputs are immutable and always
+ * present. Visible defaults initialize the client's controls; they are not filled
+ * back in after submit. A singleton checkbox the operator turns off is omitted,
+ * matching native `HtmlFormData`. An unchecked group is `[]`. Number `0` stays
+ * `0`. An omitted or empty required control rejects instead of accepting its default.
+ */
 function formDataFromElicitation(form: HtmlForm, content: Record<string, ElicitationContentValue>): HtmlFormData {
 	const others = otherProperties(form);
+	const hidden = new Map(form.hidden);
 	const data: HtmlFormData = {};
-	for (const [name, value] of form.hidden) data[name] = value;
+	for (const [name, value] of form.hidden) {
+		const submitted = content[name];
+		if (submitted !== undefined && submitted !== value) {
+			throw new Error(`Hidden field cannot be changed: ${name}`);
+		}
+		data[name] = value;
+	}
 	for (const field of form.fields) {
-		if (!field.name) continue;
-		const value = content[field.name];
+		if (!field.name || hidden.has(field.name)) continue;
+		const present = Object.hasOwn(content, field.name);
+		const value = present ? content[field.name] : undefined;
 		let formValue: HtmlFormValue | undefined;
 		if (field.kind === "choice") {
-			const picked = new Set(
-				field.options.flatMap((option, index) => {
-					const chosen = Array.isArray(value)
-						? value.includes(option.value)
-						: typeof value === "boolean"
-							? value
-							: value === option.value;
-					return chosen ? [index] : [];
-				}),
-			);
-			const other = others.get(field);
-			const typed = other === undefined ? undefined : content[other];
-			formValue = choiceValue(field, picked, typeof typed === "string" ? typed : undefined);
+			formValue = choiceFromElicitation(field, present, value, others.get(field), content);
+		} else if (!present) {
+			formValue = undefined;
+		} else if (typeof value === "number" && Number.isFinite(value)) {
+			formValue = value;
 		} else {
-			formValue = textValue(field, value === undefined || Array.isArray(value) ? "" : String(value));
+			formValue = textValue(
+				field,
+				value === undefined || Array.isArray(value) || typeof value === "boolean" ? "" : String(value),
+			);
 		}
+		const error = fieldError(field, formValue);
+		if (error) throw new Error(`${field.name}: ${error}`);
 		if (formValue !== undefined) data[field.name] = formValue;
 	}
 	return data;
+}
+
+function choiceFromElicitation(
+	field: ChoiceField,
+	present: boolean,
+	value: ElicitationContentValue | undefined,
+	otherName: string | undefined,
+	content: Record<string, ElicitationContentValue>,
+): HtmlFormValue | undefined {
+	const typed = otherName === undefined ? undefined : content[otherName];
+	const other = typeof typed === "string" ? typed : undefined;
+	if (!present || value === false) {
+		return choiceValue(field, new Set(), other);
+	}
+	if (value === true) {
+		const option = field.options.find(option => !option.disabled);
+		if (!option) return choiceValue(field, new Set(), other);
+		const index = field.options.indexOf(option);
+		return choiceValue(field, new Set([index]), other);
+	}
+	const picked = new Set(
+		field.options.flatMap((option, index) => {
+			const chosen = Array.isArray(value) ? value.includes(option.value) : value === option.value;
+			return chosen && !option.disabled ? [index] : [];
+		}),
+	);
+	return choiceValue(field, picked, other);
 }
 
 /** Narrows a `CreateElicitationResponse` to the accepted-with-content branch; the SDK's `action: string` catch-all arm otherwise defeats literal narrowing on `action !== "accept"`. */
@@ -940,7 +1005,9 @@ export function createAcpExtensionUiContext(
 			};
 		},
 		formDialog: async (html, dialogOptions) => {
-			if (!supportsForm) return undefined;
+			// No form elicitation is not a cancel and not a default submit. Hold so a
+			// board answer can win the same dialog; abort is the only local exit.
+			if (!supportsForm) return holdUntilAbort(dialogOptions?.signal);
 			const form = parseHtmlForm(html);
 			const { properties, required } = formElicitationSchema(form);
 			let timedOut = false;
@@ -961,9 +1028,11 @@ export function createAcpExtensionUiContext(
 				},
 			);
 			if (timedOut) return { data: defaultFormData(form), timedOut: true };
+			// Cancel is not an accept: never fill visible defaults.
 			if (!content) return undefined;
 			return { data: formDataFromElicitation(form, content) };
 		},
+		approve: async (_prompt, dialogOptions) => holdUntilAbort(dialogOptions?.signal),
 		notify: (message, type) => {
 			logger.debug("ACP extension notification", { message, type });
 		},
@@ -1077,6 +1146,9 @@ export class AcpAgent implements Agent {
 					resume: {},
 					close: {},
 				},
+				_meta: {
+					"omp.missionLifecycle": 1,
+				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
 			// claude-agent-acp and codex-acp advertise steering; clients such as
@@ -1174,7 +1246,7 @@ export class AcpAgent implements Agent {
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		this.#applyModeChange(record, params.modeId);
+		await this.#applyModeChange(record, params.modeId);
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: this.#buildCurrentModeUpdate(record.session),
@@ -1191,7 +1263,7 @@ export class AcpAgent implements Agent {
 
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
-				this.#applyModeChange(record, params.value);
+				await this.#applyModeChange(record, params.value);
 				break;
 			case MODEL_CONFIG_ID:
 				await this.#setModelById(record.session, params.value);
@@ -1827,7 +1899,7 @@ export class AcpAgent implements Agent {
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
-				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				interactivePrompts: true,
 			}),
 		);
 		try {
@@ -1893,7 +1965,7 @@ export class AcpAgent implements Agent {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
-				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				interactivePrompts: true,
 			}),
 		);
 		try {
@@ -1920,7 +1992,7 @@ export class AcpAgent implements Agent {
 	): Promise<ManagedSessionRecord> {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
-				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				interactivePrompts: true,
 			}),
 		);
 		try {
@@ -1996,6 +2068,8 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingCompactionNotifications: undefined,
+			planReview: undefined,
+			planTools: undefined,
 		};
 	}
 
@@ -2548,43 +2622,81 @@ export class AcpAgent implements Agent {
 		return session.getPlanModeState()?.enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID;
 	}
 
-	#applyModeChange(record: ManagedSessionRecord, modeId: string): void {
+	async #applyModeChange(record: ManagedSessionRecord, modeId: string): Promise<void> {
 		const session = record.session;
 		const availableModes = this.#getAvailableModes(session);
 		if (!availableModes.some(mode => mode.id === modeId)) {
 			throw new Error(`Unsupported ACP mode: ${modeId}`);
 		}
-		if (modeId === ACP_PLAN_MODE_ID) {
-			const previous = session.getPlanModeState();
+		const previous = acpSessionModeState(session.getPlanModeState());
+		const entering = modeId === ACP_PLAN_MODE_ID;
+		if (entering === (session.getPlanModeState()?.enabled === true)) {
+			return;
+		}
+		if (entering) {
+			const previousState = session.getPlanModeState();
+			const planFilePath = previousState?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+			const enabled = this.#enabledToolNames(session);
+			record.planTools = enabled.filter(name => !isMCPToolName(name));
 			session.setPlanModeState({
 				enabled: true,
-				planFilePath: previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL,
-				workflow: previous?.workflow ?? "parallel",
-				reentry: previous !== undefined,
+				planFilePath,
+				workflow: previousState?.workflow ?? "parallel",
+				reentry: previousState !== undefined,
 			});
-			// Mirror `InteractiveMode.#enterPlanMode`: register the plan-proposal
-			// handler that consumes `xd://propose` writes from plan mode. Without
-			// this, proposal dispatch falls through and plan mode has no approval
-			// path (issue #1869).
+			const planTools = enabled.filter(name => name !== "write");
+			if (session.hasBuiltInTool?.("write") && !planTools.includes("write")) planTools.push("write");
+			await session.setActiveToolsByName(planTools);
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+			session.sessionManager.appendModeChange("plan", { planFilePath });
 		} else {
+			record.planReview?.dismiss();
+			record.planReview = undefined;
 			session.setPlanProposalHandler?.(null);
 			session.setPlanModeState(undefined);
+			if (record.planTools) {
+				await session.setActiveToolsByName(record.planTools);
+				record.planTools = undefined;
+			}
+		}
+		await this.#emitModeChanged(record, previous);
+	}
+
+	#enabledToolNames(session: AgentSession): string[] {
+		if ("getEnabledToolNames" in session && typeof session.getEnabledToolNames === "function") {
+			const names = session.getEnabledToolNames();
+			return Array.isArray(names) ? names.filter((name): name is string => typeof name === "string") : [];
+		}
+		if ("getActiveToolNames" in session && typeof session.getActiveToolNames === "function") {
+			const names = session.getActiveToolNames();
+			return Array.isArray(names) ? names.filter((name): name is string => typeof name === "string") : [];
+		}
+		return [];
+	}
+
+	async #emitModeChanged(record: ManagedSessionRecord, previous: ExtensionSessionModeState): Promise<void> {
+		const state = acpSessionModeState(record.session.getPlanModeState());
+		if (JSON.stringify(previous) === JSON.stringify(state)) return;
+		try {
+			await record.session.extensionRunner?.emit({ type: "mode_changed", previous, state });
+		} catch (error) {
+			logger.warn("Failed to emit ACP mode_changed", { error });
+		}
+	}
+
+	#readAcpPlanFileSync(session: AgentSession, planFilePath: string): string | null {
+		try {
+			return readFileSync(this.#resolveAcpPlanFilePath(session, planFilePath), "utf8");
+		} catch (error) {
+			if (isEnoent(error)) return null;
+			throw error;
 		}
 	}
 
 	/**
-	 * Plan-proposal handler installed while ACP plan mode is active. The agent
-	 * submits the finalized plan by writing its `<slug>`/title to
-	 * `xd://propose`; this handler validates the plan file, normalizes the
-	 * title, asks the ACP client to confirm (via `unstable_createElicitation`
-	 * when supported), and on approval keeps the chosen plan path, exits plan
-	 * mode, and notifies the client so the agent regains full tools.
-	 *
-	 * Mirrors `InteractiveMode.#handlePlanProposal` for the parts the agent sees
-	 * (same `PlanApprovalDetails` shape). Clients without form-mode elicitation
-	 * get an auto-approve so plan mode is never stranded — the agent always has
-	 * a way out.
+	 * Plan-proposal handler installed while ACP plan mode is active. The review
+	 * stays open until a closing choice. Clients without elicitation and no
+	 * extension listener hold until abort; they never auto-approve.
 	 */
 	async #handleAcpPlanProposal(record: ManagedSessionRecord, title: string): Promise<AgentToolResult<unknown>> {
 		const session = record.session;
@@ -2602,35 +2714,83 @@ export class AcpAgent implements Agent {
 			readPlan: url => this.#readAcpPlanFile(session, url),
 			listPlanFiles: () => this.#listAcpLocalPlanFiles(session),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
-		const details: PlanApprovalDetails = {
-			planFilePath,
+		const details: PlanApprovalDetails = { planFilePath, title: resolvedTitle, planExists: true };
+		const review = new AcpPlanReview({
+			sessionId: session.sessionId,
 			title: resolvedTitle,
-			planExists: true,
-		};
-		if (!approved) {
-			// Rejection keeps plan mode active for another planning turn. Promote the
-			// reviewed path into plan-mode state so the next `#buildPlanModeMessage()`
-			// targets the plan just reviewed, not the stale state path.
-			if (state.planFilePath !== planFilePath) {
-				session.setPlanModeState({ ...state, planFilePath });
+			planFilePath,
+			planContent,
+			options: planReviewChoices().map(id => ({
+				id,
+				label: id,
+				disabled: id === "keep" && this.#keepContextDisabled(session),
+			})),
+		});
+		record.planReview = review;
+		const requested = session.extensionRunner?.emit(review.requested) ?? Promise.resolve();
+		try {
+			await requested;
+			const decision = await this.#awaitPlanDecision(record, review, planFilePath, planContent);
+			if (decision.choice === "refine") {
+				if (state.planFilePath !== planFilePath) {
+					session.setPlanModeState({ ...state, planFilePath });
+				}
+				const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Plan refinement requested. Update the plan file, then write ${normalizedTitle} to xd://propose again when ready.`,
+						},
+					],
+					details,
+				};
 			}
-			const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
-			return {
-				content: [
-					{
-						type: "text" as const,
-						text: `Plan refinement requested. Update the plan file, then write ${normalizedTitle} to xd://propose again when ready.`,
-					},
-				],
-				details,
-			};
+			if (decision.choice === "compact") {
+				const compacted = await this.#compactApprovedPlan(session, resolvedTitle, planContent);
+				if (!compacted) {
+					return {
+						content: [{ type: "text" as const, text: "Compaction was cancelled. The plan was not approved." }],
+						details,
+					};
+				}
+			}
+			return await this.#approvePlan(record, planFilePath, resolvedTitle, planContent, details);
+		} finally {
+			if (record.planReview === review) record.planReview = undefined;
 		}
-		// Approved. Set the plan reference so the next turn injects the plan
-		// content as context (the file keeps its agent-chosen name — no rename),
+	}
+
+	#keepContextDisabled(session: AgentSession): boolean {
+		const usage = session.getContextUsage?.();
+		const percent = usage?.contextWindow ? (usage.tokens / usage.contextWindow) * 100 : undefined;
+		return percent !== undefined && percent > PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT;
+	}
+
+	async #compactApprovedPlan(session: AgentSession, title: string, planContent: string): Promise<boolean> {
+		if (typeof session.compact !== "function") return true;
+		try {
+			await session.compact(undefined, {
+				internalGuidance: `Approved plan "${title}". Preserve this plan in the summary.\n\n${planContent}`,
+				suppressContinuation: true,
+			});
+			return true;
+		} catch (error) {
+			logger.warn("ACP plan compaction was cancelled", { error });
+			return false;
+		}
+	}
+
+	async #approvePlan(
+		record: ManagedSessionRecord,
+		planFilePath: string,
+		resolvedTitle: string,
+		planContent: string,
+		details: PlanApprovalDetails,
+	): Promise<AgentToolResult<unknown>> {
+		const session = record.session;
+		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID);
 		session.setPlanReferencePath(planFilePath);
-		session.setPlanProposalHandler?.(null);
-		session.setPlanModeState(undefined);
 		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
 		let autosaveFailed = false;
 		try {
@@ -2641,10 +2801,7 @@ export class AcpAgent implements Agent {
 				planContent,
 			});
 		} catch (error) {
-			logger.warn("Failed to autosave approved plan", {
-				acpSessionId: record.protocolSessionId,
-				error,
-			});
+			logger.warn("Failed to autosave approved plan", { acpSessionId: record.protocolSessionId, error });
 			autosaveFailed = true;
 		}
 		try {
@@ -2714,36 +2871,225 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	/**
-	 * Ask the ACP client to confirm plan approval. Returns `true` only on an
-	 * explicit `APPROVE_OPTION` selection. Refine, dismissal (`undefined`), or
-	 * any unrecognized value falls through to refine semantics — the caller
-	 * keeps plan mode active and surfaces guidance text to the agent. Clients
-	 * without `elicitation.form` support auto-approve because there is no
-	 * confirmation surface available; without that, plan mode would strand
-	 * the agent (the bug this method exists to fix).
-	 */
-	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
+	async #awaitPlanDecision(
+		record: ManagedSessionRecord,
+		review: AcpPlanReview,
+		planFilePath: string,
+		snapshot: string,
+	): Promise<AcpPlanReviewDecision> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
-		if (!supportsForm) return true;
-		// Include a short preview of the plan so the user has context in the
-		// dialog. Keep the body bounded — Zed renders elicitation messages
-		// inline and a multi-thousand-line plan blows out the dialog.
-		const previewLines = planContent.split("\n").slice(0, 12).join("\n");
-		const ellipsis = planContent.split("\n").length > 12 ? "\n…" : "";
-		const message = `Approve plan "${title}" and start implementation?\n\n${previewLines}${ellipsis}`;
+		const signal = this.#connection.signal;
+		if (signal.aborted) {
+			review.dismiss();
+			return { choice: "refine", by: "local" };
+		}
+		const onAbort = () => review.dismiss();
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			let pending: Promise<AcpPlanReviewDecision | "dismissed" | "stale"> | undefined;
+			let abort: AbortController | undefined;
+			for (;;) {
+				if (review.closed) {
+					const settled = await review.wait();
+					return settled === "dismissed" ? { choice: "refine", by: "local" } : settled;
+				}
+				if (!pending && supportsForm) {
+					abort = new AbortController();
+					pending = this.#elicitPlanChoice(record, review, planFilePath, snapshot, abort.signal);
+				}
+				const winner = await Promise.race([
+					review.wait().then(value => ({ source: "extension" as const, value })),
+					(pending ?? new Promise<never>(() => {})).then(value => ({ source: "elicit" as const, value })),
+				]);
+				if (winner.source === "extension") {
+					if (winner.value === "dismissed") return { choice: "refine", by: "local" };
+					if (winner.value.choice === "save") {
+						await this.#autosaveOpenPlan(record, review);
+						continue;
+					}
+					abort?.abort();
+					return winner.value;
+				}
+				pending = undefined;
+				abort = undefined;
+				if (winner.value === "stale") continue;
+				if (winner.value === "dismissed") return { choice: "refine", by: "local" };
+				if (winner.value.choice === "save") {
+					await this.#autosaveOpenPlan(record, review);
+					continue;
+				}
+				await this.#emitPlanReviewResolved(record, review, winner.value.choice, "local");
+				return winner.value;
+			}
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	async #elicitPlanChoice(
+		record: ManagedSessionRecord,
+		review: AcpPlanReview,
+		planFilePath: string,
+		snapshot: string,
+		signal: AbortSignal,
+	): Promise<AcpPlanReviewDecision | "dismissed" | "stale"> {
+		const preview = snapshot.split("\n").slice(0, 12).join("\n");
 		const value = await elicitFromAcpClient(
 			this.#connection,
-			sessionId,
+			record.protocolSessionId,
 			"select",
-			message,
-			{ type: "string", enum: [APPROVE_OPTION, REFINE_OPTION] },
-			undefined,
+			`Plan review "${review.requested.title}"\n\n${preview}`,
+			{ type: "string", title: "Plan review", enum: planReviewChoices() },
+			{ signal },
 		);
-		// Approve ONLY on the explicit approve selection. Dismissal, cancel,
-		// timeout, or any other non-approve response falls through to refine
-		// semantics so closing the dialog can never grant write access.
-		return value === APPROVE_OPTION;
+		const choice = planReviewChoices().find(item => item === value);
+		if (!choice) {
+			if (!signal.aborted) review.dismiss();
+			return "dismissed";
+		}
+		if (choice === "save") return { choice, by: "local" };
+		const current = this.#readAcpPlanFileSync(record.session, planFilePath);
+		if (!review.resolve(choice, undefined, current, "local")) return "stale";
+		return { choice, by: "local" };
+	}
+
+	async #autosaveOpenPlan(record: ManagedSessionRecord, review: AcpPlanReview): Promise<void> {
+		const current =
+			this.#readAcpPlanFileSync(record.session, review.requested.planFilePath) ?? review.requested.planContent;
+		try {
+			await autosaveApprovedPlan({
+				settings: record.session.settings,
+				cwd: record.session.sessionManager.getCwd(),
+				title: review.requested.title,
+				planContent: current,
+			});
+		} catch (error) {
+			logger.warn("Failed to autosave open ACP plan", { acpSessionId: record.protocolSessionId, error });
+		}
+	}
+
+	async #emitPlanReviewResolved(
+		record: ManagedSessionRecord,
+		review: AcpPlanReview,
+		choice: AcpPlanReviewDecision["choice"],
+		by: "local" | "extension",
+	): Promise<void> {
+		try {
+			await record.session.extensionRunner?.emit({
+				type: "plan_review_resolved",
+				reviewId: review.reviewId,
+				sessionId: record.session.sessionId,
+				choice,
+				by,
+			});
+		} catch (error) {
+			logger.warn("Failed to emit plan_review_resolved", { error });
+		}
+	}
+
+	async #setExtensionSessionMode(
+		record: ManagedSessionRecord,
+		request: SessionModeRequest,
+	): Promise<SessionModeResult> {
+		const session = record.session;
+		const state = acpSessionModeState(session.getPlanModeState());
+		const transitioning = session.isSessionTransitioning;
+		const compacting = session.isCompacting;
+		if (session.isStreaming || transitioning || compacting) {
+			return { ok: false, code: "busy", message: "A turn or mode transition is already running.", state };
+		}
+		if (request.mode !== "plan") {
+			return { ok: false, code: "invalid_request", message: `ACP does not implement ${request.mode} mode.`, state };
+		}
+		if (!cfgPlanEnabled.get(session.settings)) {
+			return { ok: false, code: "disabled", message: "Plan mode is disabled.", state };
+		}
+		const before = this.#getCurrentModeId(session);
+		const entering = request.action === "enter";
+		if (entering !== (before === ACP_PLAN_MODE_ID)) {
+			await this.#applyModeChange(record, entering ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID);
+			try {
+				await this.#connection.sessionUpdate({
+					sessionId: record.protocolSessionId,
+					update: this.#buildCurrentModeUpdate(session),
+				});
+				await this.#pushConfigOptionUpdate(record);
+			} catch (error) {
+				logger.warn("Failed to emit ACP mode updates", { error });
+			}
+		}
+		return {
+			ok: true,
+			changed: before !== this.#getCurrentModeId(session),
+			state: acpSessionModeState(session.getPlanModeState()),
+		};
+	}
+
+	// Synchronous on purpose: callers treat the result as a boolean, and a Promise would be truthy.
+	#resolveExtensionPlanReview(
+		record: ManagedSessionRecord,
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string },
+	): boolean {
+		const review = record.planReview;
+		if (!review || review.closed || review.reviewId !== reviewId) return false;
+		if (choice === "save") {
+			void this.#autosaveOpenPlan(record, review);
+			return true;
+		}
+		if (choice === "refine" && !input?.feedback?.trim()) return false;
+		const current = this.#readAcpPlanFileSync(record.session, review.requested.planFilePath);
+		if (!review.resolve(choice, input, current, "extension")) return false;
+		void this.#emitPlanReviewResolved(record, review, choice, "extension");
+		return true;
+	}
+
+	async #openExtensionPlanReview(record: ManagedSessionRecord): Promise<boolean> {
+		if (record.planReview && !record.planReview.closed) return false;
+		if (!record.session.getPlanModeState()?.enabled) {
+			const entered = await this.#setExtensionSessionMode(record, { mode: "plan", action: "enter" });
+			if (!entered.ok) return false;
+		}
+		const state = record.session.getPlanModeState();
+		const planFilePath = state?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+		const planContent = this.#readAcpPlanFileSync(record.session, planFilePath) ?? "";
+		const review = new AcpPlanReview({
+			sessionId: record.session.sessionId,
+			title: planFilePath,
+			planFilePath,
+			planContent,
+			options: planReviewChoices().map(id => ({
+				id,
+				label: id,
+				disabled: id === "keep" && this.#keepContextDisabled(record.session),
+			})),
+		});
+		record.planReview = review;
+		const settling = this.#settleOpenedReview(record, review, planFilePath, planContent);
+		await record.session.extensionRunner?.emit(review.requested);
+		void settling;
+		return true;
+	}
+
+	async #settleOpenedReview(
+		record: ManagedSessionRecord,
+		review: AcpPlanReview,
+		planFilePath: string,
+		planContent: string,
+	): Promise<void> {
+		const decision = await this.#awaitPlanDecision(record, review, planFilePath, planContent);
+		if (record.planReview === review) record.planReview = undefined;
+		if (decision.choice === "refine" || decision.choice === "save") return;
+		if (decision.choice === "compact") {
+			const compacted = await this.#compactApprovedPlan(record.session, review.requested.title, planContent);
+			if (!compacted) return;
+		}
+		await this.#approvePlan(record, planFilePath, review.requested.title, planContent, {
+			planFilePath,
+			title: review.requested.title,
+			planExists: true,
+		});
 	}
 
 	#buildModeState(session: AgentSession): SessionModeState {
@@ -3291,8 +3637,8 @@ export class AcpAgent implements Agent {
 			() => record.protocolSessionId,
 			this.#clientCapabilities,
 		);
+		record.setToolUIContext?.(uiContext, true);
 		if (this.#clientCapabilities?.elicitation?.form != null) {
-			record.setToolUIContext?.(uiContext, true);
 			record.session.setUsageFallbackConfirmer((confirmation, signal) => {
 				const reserve =
 					confirmation.remainingPercent === undefined
@@ -3359,6 +3705,15 @@ export class AcpAgent implements Agent {
 				},
 				hasPendingMessages: () => record.session.queuedMessageCount > 0,
 				shutdown: () => {},
+				resolvePlanReview: (reviewId, choice, input) =>
+					this.#resolveExtensionPlanReview(record, reviewId, choice, input),
+				getPendingPlanReview: () =>
+					record.planReview && !record.planReview.closed ? record.planReview.requested : undefined,
+				openPlanReview: () => this.#openExtensionPlanReview(record),
+				sessionModes: {
+					getState: () => acpSessionModeState(record.session.getPlanModeState()),
+					set: request => this.#setExtensionSessionMode(record, request),
+				},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
@@ -3394,6 +3749,16 @@ export class AcpAgent implements Agent {
 			uiContext,
 			"rpc",
 		);
+		// Mission autostart must see native plan mode during session_start, before
+		// any client prompt. The newSession response snapshot carries the mode, so
+		// this does not emit a session update ahead of the bootstrap guard.
+		if (
+			process.env.OMP_MISSION_AUTOSTART?.trim() &&
+			record.session.settings &&
+			cfgPlanEnabled.get(record.session.settings)
+		) {
+			await this.#applyModeChange(record, ACP_PLAN_MODE_ID);
+		}
 		await extensionRunner.emit({ type: "session_start" });
 		record.extensionsConfigured = true;
 	}
@@ -3522,6 +3887,7 @@ export class AcpAgent implements Agent {
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
+		record.planReview?.dismiss();
 		this.#sessions.delete(sessionId);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record);
@@ -3580,6 +3946,7 @@ export class AcpAgent implements Agent {
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
 					try {
+						record.planReview?.dismiss();
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
 						await this.#cancelPromptForClose(record);
 						await this.#disposeSessionRecord(record, reason);

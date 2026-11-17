@@ -98,6 +98,7 @@ async function createSession(
 		xdev?: XdevState;
 		builtInToolNames?: string[];
 		persist?: boolean;
+		extensionRunner?: ExtensionRunner;
 	},
 ): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -132,6 +133,7 @@ async function createSession(
 		toolRegistry,
 		xdev: options?.xdev,
 		builtInToolNames: options?.builtInToolNames,
+		extensionRunner: options?.extensionRunner,
 	});
 
 	if (bridge) sess.setClientBridge(bridge);
@@ -165,6 +167,83 @@ it("eval bridge dispatch uses the same ACP gate as a direct tool call", async ()
 
 	expect(permissionSpy).toHaveBeenCalledTimes(1);
 	expect(bashTool.executeCalls).toBe(1);
+});
+
+function approvalRunner(
+	approve: (prompt: unknown, options?: { signal?: AbortSignal }) => Promise<unknown>,
+): ExtensionRunner {
+	return new Proxy({} as ExtensionRunner, {
+		get(_target, prop) {
+			if (prop === "getUIContext") return () => ({ approve });
+			if (typeof prop === "symbol") return undefined;
+			return () => undefined;
+		},
+	});
+}
+
+it("board approve wins the tool permission race and cancels the client dialog", async () => {
+	const bashTool = makeFakeTool("bash");
+	let clientCancelled = false;
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		requestPermission(_toolCall, _options, _signal, steeringSignal) {
+			const pending = Promise.withResolvers<{ outcome: "cancelled" }>();
+			steeringSignal?.addEventListener(
+				"abort",
+				() => {
+					clientCancelled = true;
+					pending.resolve({ outcome: "cancelled" });
+				},
+				{ once: true },
+			);
+			return pending.promise;
+		},
+	};
+	session = await createSession(
+		[bashTool],
+		bridge,
+		{},
+		{
+			extensionRunner: approvalRunner(async () => "once"),
+		},
+	);
+	await session.setActiveToolsByName(["bash"]);
+	await session
+		.getToolForEvalBridge("bash")!
+		.execute("call-board", { command: "echo hi" }, undefined, undefined as never, undefined as never);
+	expect(bashTool.executeCalls).toBe(1);
+	expect(clientCancelled).toBe(true);
+});
+
+it("client permission wins the tool approval race and the tool runs once", async () => {
+	const bashTool = makeFakeTool("bash");
+	let approveAborted = false;
+	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	session = await createSession(
+		[bashTool],
+		bridge,
+		{},
+		{
+			extensionRunner: approvalRunner((_prompt, options) => {
+				const pending = Promise.withResolvers<"deny">();
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						approveAborted = true;
+						pending.resolve("deny");
+					},
+					{ once: true },
+				);
+				return pending.promise;
+			}),
+		},
+	);
+	await session.setActiveToolsByName(["bash"]);
+	await session
+		.getToolForEvalBridge("bash")!
+		.execute("call-client", { command: "echo hi" }, undefined, undefined as never, undefined as never);
+	expect(bashTool.executeCalls).toBe(1);
+	expect(approveAborted).toBe(true);
 });
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {

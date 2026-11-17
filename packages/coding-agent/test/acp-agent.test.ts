@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,7 +9,11 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	Extension,
+	ExtensionContext,
+	ExtensionUIContext,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -21,6 +25,7 @@ import {
 	AcpAgent,
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { canUseInteractiveBashPty } from "@oh-my-pi/pi-coding-agent/tools/bash-pty-selection";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type {
@@ -142,8 +147,12 @@ class FakeAgentSession {
 	fastMode = false;
 	clientBridge: ClientBridge | undefined;
 	forcedToolChoice: string | undefined;
+	#settings: Settings | undefined;
 	get settings(): Settings {
-		return Settings.instance;
+		return this.#settings ?? Settings.instance;
+	}
+	set settings(value: Settings) {
+		this.#settings = value;
 	}
 	promptCalls: string[] = [];
 	steerCalls: Array<{ text: string; images: unknown[] }> = [];
@@ -344,8 +353,9 @@ class FakeAgentSession {
 
 	async refreshMCPTools(_tools: unknown[]): Promise<void> {}
 
-	getContextUsage(): undefined {
-		return undefined;
+	contextUsage?: { tokens: number | null; contextWindow: number | null; percent: number | null };
+	getContextUsage(): { tokens: number | null; contextWindow: number | null; percent: number | null } | undefined {
+		return this.contextUsage;
 	}
 
 	readonly #sessionChangeCallbacks = new Set<() => void>();
@@ -502,7 +512,7 @@ function holdPromptStreaming(session: FakeAgentSession): () => void {
 	return () => finishPrompt();
 }
 
-type SetToolUIContextSpy = (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+type SetToolUIContextSpy = Mock<(uiContext: ExtensionUIContext, hasUI: boolean) => void>;
 
 interface AgentHarness {
 	agent: AcpAgent;
@@ -511,7 +521,6 @@ interface AgentHarness {
 	abortController: AbortController;
 	sessions: FakeAgentSession[];
 	setToolUIContextSpies: SetToolUIContextSpy[];
-	sessionFactoryOptions: Array<{ interactivePrompts?: boolean } | undefined>;
 	cwdA: string;
 	cwdB: string;
 	findSession(sessionId: string): FakeAgentSession | undefined;
@@ -558,6 +567,10 @@ async function createHarness(
 		permissionHandler?: (request: RequestPermissionRequest) => void;
 		/** Gives each session the factory creates a real extension runner with no extensions. */
 		extensionRunners?: boolean;
+		/** Extensions installed on each factory runner before session_start. */
+		extensions?: Extension[];
+		/** Bind the in-memory settings object so plan mode and autostart can read it. */
+		bindSettings?: boolean;
 		/** Exposed to each created session's `modelRegistry` for MCP credential round-trips. */
 		authStorage?: AuthStorage;
 	} = {},
@@ -571,14 +584,13 @@ async function createHarness(
 	await fs.promises.mkdir(cwdA, { recursive: true });
 	await fs.promises.mkdir(cwdB, { recursive: true });
 	setAgentDir(agentDir);
-	await Settings.init({ agentDir, inMemory: true });
+	const settings = await Settings.init({ agentDir, inMemory: true });
 
 	const updates: SessionNotification[] = [];
 	const extNotifications: AgentHarness["extNotifications"] = [];
 	const abortController = new AbortController();
 	const sessions: FakeAgentSession[] = [];
 	const setToolUIContextSpies: SetToolUIContextSpy[] = [];
-	const sessionFactoryOptions: Array<{ interactivePrompts?: boolean } | undefined> = [];
 	const connection = {
 		sessionUpdate: async (notification: SessionNotification) => {
 			// Only await when a hook is configured: `await undefined` would insert a
@@ -602,12 +614,13 @@ async function createHarness(
 
 	const initialSession = new FakeAgentSession(cwdA);
 	sessions.push(initialSession);
-	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
+	const factory = async (cwd: string) => {
 		const session = new FakeAgentSession(cwd);
+		if (options.bindSettings) session.settings = settings;
 		if (options.authStorage) session.authStorage = options.authStorage;
-		if (options.extensionRunners) {
+		if (options.extensionRunners || options.extensions) {
 			session.extensionRunner = new ExtensionRunner(
-				[],
+				options.extensions ?? [],
 				new ExtensionRuntime(),
 				cwd,
 				session.sessionManager,
@@ -617,7 +630,6 @@ async function createHarness(
 		const setToolUIContext = vi.fn();
 		sessions.push(session);
 		setToolUIContextSpies.push(setToolUIContext);
-		sessionFactoryOptions.push(factoryOptions);
 		return { session: session as unknown as AgentSession, setToolUIContext };
 	};
 
@@ -638,7 +650,6 @@ async function createHarness(
 		abortController,
 		sessions,
 		setToolUIContextSpies,
-		sessionFactoryOptions,
 		cwdA,
 		cwdB,
 		findSession: (sessionId: string) => sessions.find(session => session.sessionId === sessionId),
@@ -838,7 +849,9 @@ describe("ACP agent", () => {
 	});
 
 	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const harness = await createHarness();
+		const harness = await createHarness({
+			elicitationHandler: async () => ({ action: "accept", content: { value: "execute" } }),
+		});
 		cfgPlanEnabled.set(Settings.instance, true);
 
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
@@ -898,7 +911,9 @@ describe("ACP agent", () => {
 		await Bun.sleep(0);
 	});
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
-		const harness = await createHarness();
+		const harness = await createHarness({
+			elicitationHandler: async () => ({ action: "accept", content: { value: "execute" } }),
+		});
 		cfgPlanEnabled.set(Settings.instance, true);
 		cfgPlanAutosave.set(Settings.instance, true);
 
@@ -933,7 +948,9 @@ describe("ACP agent", () => {
 	});
 
 	it("plan-proposal handler approves and notes autosave failure without the path", async () => {
-		const harness = await createHarness();
+		const harness = await createHarness({
+			elicitationHandler: async () => ({ action: "accept", content: { value: "execute" } }),
+		});
 		cfgPlanEnabled.set(Settings.instance, true);
 		const blocker = path.join(harness.cwdA, "blocker");
 		await Bun.write(blocker, "x");
@@ -1016,6 +1033,26 @@ describe("ACP agent", () => {
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
+	});
+
+	it("plan-proposal handler holds without elicitation until abort and does not approve", async () => {
+		const harness = await createHarness();
+		cfgPlanEnabled.set(Settings.instance, true);
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId)!;
+		await harness.agent.setSessionMode({ sessionId: created.sessionId, modeId: "plan" });
+		const localOptions = {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		};
+		cleanupRoots.push(resolveLocalUrlToPath("local://", localOptions));
+		const planPath = resolveLocalUrlToPath("local://words-counter-plan.md", localOptions);
+		await Bun.write(planPath, "# Words Counter\n\nFile contents.");
+		const pending = session.planProposalHandler!("words-counter");
+		harness.abortController.abort();
+		const result = (await pending) as { content: Array<{ text: string }> };
+		expect(result.content[0]?.text).toMatch(/refinement requested/i);
+		expect(session.planReferencePath).toBeUndefined();
 	});
 
 	it("buffers compaction notifications until the client knows the session", async () => {
@@ -3677,7 +3714,6 @@ describe("ACP agent", () => {
 			prompt: [{ type: "text", text: "ping" }],
 		} as PromptRequest);
 
-		expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts: true }]);
 		expect(harness.setToolUIContextSpies).toHaveLength(1);
 		expect(harness.setToolUIContextSpies[0]).toHaveBeenCalledTimes(1);
 		expect(harness.setToolUIContextSpies[0]).toHaveBeenCalledWith(
@@ -3688,22 +3724,43 @@ describe("ACP agent", () => {
 		await harness.agent.dispose();
 	});
 
-	it("does not install the tool UI context without form elicitation", async () => {
-		const harness = await createHarness({ clientCapabilities: {} });
-		const session = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
-		await harness.agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "ping" }],
-		} as PromptRequest);
+	it("installs the HTML bridge without form elicitation and cancels instead of approving", async () => {
+		const messages: string[] = [];
+		const harness = await createHarness({
+			clientCapabilities: {},
+			elicitationHandler: async request => {
+				messages.push(request.message);
+				return { action: "accept", content: { value: "Yes" } };
+			},
+		});
+		await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 
-		expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts: false }]);
 		expect(harness.setToolUIContextSpies).toHaveLength(1);
-		expect(harness.setToolUIContextSpies[0]).not.toHaveBeenCalled();
+		const ui = harness.setToolUIContextSpies[0]?.mock.calls[0]?.[0] as ExtensionUIContext | undefined;
+		if (!ui?.approve || !ui.formDialog) throw new Error("ACP UI must expose approve and formDialog");
+		expect(await ui.select("Spend a saved reset?", ["Yes", "No"])).toBeUndefined();
+		expect(await ui.confirm("Approve the plan?", "Execute it")).toBe(false);
+		expect(messages).toEqual([]);
+		const controller = new AbortController();
+		const approval = ui.approve({ full: "run", compact: "run" }, { signal: controller.signal });
+		const form = ui.formDialog("<form></form>", { signal: controller.signal });
+		let settled = false;
+		const mark = () => {
+			settled = true;
+		};
+		void approval.then(mark, mark);
+		void form.then(mark, mark);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		controller.abort();
+		await expect(approval).rejects.toThrow(/aborted/);
+		await expect(form).rejects.toThrow(/aborted/);
+		expect(messages).toEqual([]);
 
 		await harness.agent.dispose();
 	});
 
-	it("keeps the extension UI context without form elicitation, with prompts that answer nothing", async () => {
+	it("keeps the extension UI context without form elicitation and cancels instead of approving", async () => {
 		const messages: string[] = [];
 		const harness = await createHarness({
 			clientCapabilities: {},
@@ -3715,13 +3772,29 @@ describe("ACP agent", () => {
 		});
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 		const runner = harness.findSession(created.sessionId)?.extensionRunner;
+		const ui = runner?.getUIContext();
+		if (!ui?.approve || !ui.formDialog) throw new Error("ACP UI must expose approve and formDialog");
 
-		// Commands such as /review branch on hasUI and cancel when the selector answers nothing.
-		// Saved-reset consent reads the session's `interactivePrompts: false` instead.
 		expect(runner?.hasUI()).toBe(true);
-		expect(await runner?.getUIContext().select("Spend a saved reset?", ["Yes", "No"])).toBeUndefined();
+		expect(await ui.select("Spend a saved reset?", ["Yes", "No"])).toBeUndefined();
+		expect(await ui.confirm("Approve the plan?", "Execute it")).toBe(false);
 		expect(messages).toEqual([]);
-		expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts: false }]);
+		const controller = new AbortController();
+		const approval = ui.approve({ full: "run", compact: "run" }, { signal: controller.signal });
+		let settled = false;
+		void approval.then(
+			() => {
+				settled = true;
+			},
+			() => {
+				settled = true;
+			},
+		);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		controller.abort();
+		await expect(approval).rejects.toThrow(/aborted/);
+		expect(messages).toEqual([]);
 
 		await harness.agent.dispose();
 	});
@@ -4757,4 +4830,158 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			database.close();
 		}
 	}, 20_000);
+});
+
+function missionProbeExtension(capture: {
+	ctx?: ExtensionContext;
+	requested?: PromiseWithResolvers<{ reviewId: string }>;
+}): Extension {
+	const handle = async (...args: unknown[]) => {
+		const event = args[0] as { type?: string; reviewId?: string };
+		if (event.type === "session_start") capture.ctx = args[1] as ExtensionContext;
+		if (event.type === "plan_review_requested" && event.reviewId)
+			capture.requested?.resolve({ reviewId: event.reviewId });
+	};
+	const handlers: Extension["handlers"] = new Map();
+	handlers.set("session_start", [handle]);
+	handlers.set("plan_review_requested", [handle]);
+	const extensionPath = "/test/acp-mission-probe.ts";
+	return {
+		path: extensionPath,
+		resolvedPath: extensionPath,
+		handlers,
+		tools: new Map(),
+		assistantThinkingRenderers: [],
+		assistantTextRenderers: [],
+		transcriptPresenters: [],
+		linkSchemes: [],
+		fileWriteFallbackHandlers: [],
+		fileDeleteFallbackHandlers: [],
+		messageRenderers: new Map(),
+		composerShapes: new Map(),
+		commands: new Map(),
+		flags: new Map(),
+		shortcuts: new Map(),
+	};
+}
+
+const MISSION_FORM = `<form>
+	<input type="hidden" name="token" value="secret">
+	<label>Count <input type="number" name="count" value="1"></label>
+	<label><input type="checkbox" name="ship" value="yes"> Ship</label>
+	<label><input type="checkbox" name="flags" value="a" checked> A</label>
+	<label><input type="checkbox" name="flags" value="b"> B</label>
+</form>`;
+
+describe("ACP mission plan review and native UI", () => {
+	it("enters native plan mode before session_start when OMP_MISSION_AUTOSTART is set", async () => {
+		const previous = process.env.OMP_MISSION_AUTOSTART;
+		process.env.OMP_MISSION_AUTOSTART = "/mission";
+		const capture: { ctx?: ExtensionContext } = {};
+		try {
+			const harness = await createHarness({
+				extensions: [missionProbeExtension(capture)],
+				bindSettings: true,
+			});
+			const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			const session = harness.sessions.at(-1)!;
+			expect(capture.ctx?.ui.supportsEditor).toBe(false);
+			expect(capture.ctx?.hasUI).toBe(true);
+			expect(capture.ctx?.sessionModes?.getState().plan.status).toBe("active");
+			expect(session.getPlanModeState()?.enabled).toBe(true);
+			expect(session.promptCalls).toEqual([]);
+			expect(created.modes?.currentModeId).toBe("plan");
+			expect(canUseInteractiveBashPty(true, { hasUI: true, ui: capture.ctx?.ui })).toBe(false);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_MISSION_AUTOSTART;
+			else process.env.OMP_MISSION_AUTOSTART = previous;
+		}
+	});
+
+	it("holds a form dialog until abort when the client cannot elicit", async () => {
+		const ui = createAcpExtensionUiContext({} as AgentSideConnection, () => "session", undefined);
+		const formDialog = ui.formDialog;
+		if (!formDialog) throw new Error("ACP UI must expose formDialog");
+		const controller = new AbortController();
+		const pending = formDialog(MISSION_FORM, { signal: controller.signal });
+		let settled = false;
+		void pending.then(
+			() => {
+				settled = true;
+			},
+			() => {
+				settled = true;
+			},
+		);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		controller.abort();
+		await expect(pending).rejects.toThrow(/aborted/);
+	});
+
+	it("keeps zero, arrays, and hidden fields without restoring unchecked defaults", async () => {
+		const capture: { ctx?: ExtensionContext } = {};
+		const harness = await createHarness({
+			extensions: [missionProbeExtension(capture)],
+			bindSettings: true,
+			elicitationHandler: async () => ({ action: "accept", content: { count: 0, flags: ["b"] } }),
+		});
+		await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const formDialog = capture.ctx?.ui.formDialog;
+		if (!formDialog) throw new Error("ACP UI must expose formDialog");
+		const result = await formDialog(MISSION_FORM);
+		expect(result?.data.count).toBe(0);
+		expect(result?.data.token).toBe("secret");
+		expect(result?.data.flags).toEqual(["b"]);
+		expect(result?.data.ship ?? []).toEqual([]);
+	});
+
+	it("refuses a stale or disabled plan choice and keeps save, compact, and session identity", async () => {
+		const requested = Promise.withResolvers<{ reviewId: string }>();
+		const capture: { ctx?: ExtensionContext; requested?: PromiseWithResolvers<{ reviewId: string }> } = {
+			requested,
+		};
+		const harness = await createHarness({
+			extensions: [missionProbeExtension(capture)],
+			bindSettings: true,
+		});
+		await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.sessions.at(-1)!;
+		const ctx = capture.ctx;
+		if (!ctx?.sessionModes || !ctx.resolvePlanReview || !ctx.getPendingPlanReview) {
+			throw new Error("ACP session_start must expose plan review and sessionModes");
+		}
+		expect((await ctx.sessionModes.set({ mode: "plan", action: "enter" })).ok).toBe(true);
+		const planPath = path.join(harness.cwdA, "PLAN.md");
+		const original = "original plan";
+		await Bun.write(planPath, original);
+		session.setPlanModeState({
+			enabled: true,
+			planFilePath: planPath,
+			workflow: "parallel",
+			reentry: true,
+		});
+		session.contextUsage = { contextWindow: 100, tokens: 96, percent: 96 };
+		const sessionId = session.sessionId;
+		const pending = session.planProposalHandler!("words-counter");
+		const review = await requested.promise;
+		expect(await ctx.resolvePlanReview("missing", "execute")).toBe(false);
+		expect(await ctx.resolvePlanReview(review.reviewId, "keep")).toBe(false);
+		expect(ctx.getPendingPlanReview()?.reviewId).toBe(review.reviewId);
+		await Bun.write(planPath, "changed plan");
+		expect(await ctx.resolvePlanReview(review.reviewId, "execute")).toBe(false);
+		expect(ctx.getPendingPlanReview()?.reviewId).toBe(review.reviewId);
+		await Bun.write(planPath, original);
+		expect(await ctx.resolvePlanReview(review.reviewId, "save")).toBe(true);
+		expect(ctx.getPendingPlanReview()?.reviewId).toBe(review.reviewId);
+		expect(session.getPlanModeState()?.enabled).toBe(true);
+		await session.compact();
+		expect(session.sessionId).toBe(sessionId);
+		expect(await Bun.file(planPath).text()).toBe(original);
+		expect(ctx.getPendingPlanReview()?.reviewId).toBe(review.reviewId);
+		expect(await ctx.resolvePlanReview(review.reviewId, "execute")).toBe(true);
+		await pending;
+		expect(ctx.getPendingPlanReview()).toBeUndefined();
+		expect(ctx.sessionModes.getState().plan.status).toBe("inactive");
+	});
 });

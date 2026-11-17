@@ -555,6 +555,8 @@ $ omp --mode rpc --no-session
 
 The [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol) over JSON-RPC. When the editor advertises capabilities, tool I/O routes through it and writes are gated by `session/request_permission`.
 
+Plan review is synchronous. `resolvePlanReview` returns a boolean in the same turn, so a stale plan file or a disabled choice stays held. Clients that cannot elicit hold the review and HTML forms until abort instead of auto-approving. `OMP_MISSION_AUTOSTART` enters plan mode before the first model turn.
+
 | omp tool     | ACP route                           |
 | ------------ | ----------------------------------- |
 | `bash`       | `terminal/create + terminal/output` |
